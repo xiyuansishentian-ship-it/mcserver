@@ -1,0 +1,180 @@
+name: build-apk
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.11.1'
+      - name: Get Java for Android
+        run: |
+          cat > get.py <<'EOF'
+          import hashlib, re, subprocess, urllib.request
+          base = 'https://packages.termux.dev/apt/termux-main/'
+          def get(u):
+              return urllib.request.urlopen(urllib.request.Request(u, headers={'User-Agent': 'playai-build'})).read()
+          pkgs = {}
+          for arch in ('all', 'aarch64'):
+              text = get(base + 'dists/stable/main/binary-' + arch + '/Packages').decode()
+              for block in text.split('\n\n'):
+                  d = dict(l.split(': ', 1) for l in block.split('\n') if ': ' in l and not l.startswith(' '))
+                  if 'Package' in d:
+                      pkgs[d['Package']] = d
+          todo, done = ['openjdk-25'], set()
+          while todo:
+              name = todo.pop()
+              if name in done or name not in pkgs:
+                  continue
+              done.add(name)
+              p = pkgs[name]
+              data = get(base + p['Filename'])
+              assert hashlib.sha256(data).hexdigest() == p['SHA256'], name
+              open('p.deb', 'wb').write(data)
+              subprocess.run(['dpkg-deb', '-x', 'p.deb', 'root'], check=True)
+              for dep in p.get('Depends', '').split(','):
+                  dep = re.split(r'[ (|:]', dep.strip())[0]
+                  if dep:
+                      todo.append(dep)
+          print(sorted(done))
+          EOF
+          python3 get.py
+          mkdir -p app/src/main/assets
+          tar -czf app/src/main/assets/jre.bin -C root/data/data/com.termux/files/usr lib
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/local/playai
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'playai'
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'local.playai'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'local.playai'
+                  minSdk 26
+                  targetSdk 28
+                  versionCode 1
+                  versionName '0.1'
+              }
+              lint { checkReleaseBuilds false }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application android:label="Play AI Server"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/local/playai/MainActivity.java <<'EOF'
+          package local.playai;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import java.io.*;
+
+          public class MainActivity extends Activity {
+              private TextView log;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(48, 96, 48, 48);
+                  Button b = new Button(this);
+                  b.setText("Javaテスト");
+                  b.setTextSize(22);
+                  log = new TextView(this);
+                  log.setTextSize(14);
+                  log.setTextIsSelectable(true);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(log);
+                  box.addView(b);
+                  box.addView(scroll);
+                  setContentView(box);
+                  b.setOnClickListener(v -> {
+                      b.setEnabled(false);
+                      log.setText("");
+                      new Thread(() -> {
+                          try {
+                              test();
+                          } catch (Exception e) {
+                              say("エラー: " + e);
+                          }
+                          runOnUiThread(() -> b.setEnabled(true));
+                      }).start();
+                  });
+              }
+
+              private void say(String s) {
+                  runOnUiThread(() -> log.append(s + "\n"));
+              }
+
+              private void test() throws Exception {
+                  File usr = new File(getFilesDir(), "usr");
+                  File done = new File(usr, ".done");
+                  if (!done.exists()) {
+                      say("Javaを展開中...(1回目だけ)");
+                      usr.mkdirs();
+                      File tar = new File(getCacheDir(), "jre.tar.gz");
+                      try (InputStream in = getAssets().open("jre.bin");
+                           OutputStream out = new FileOutputStream(tar)) {
+                          byte[] buf = new byte[65536];
+                          for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                      }
+                      int code = run(usr, "/system/bin/tar", "-xzf", tar.getPath(), "-C", usr.getPath());
+                      tar.delete();
+                      if (code != 0) throw new IOException("展開に失敗 " + code);
+                      done.createNewFile();
+                  }
+                  String java = new File(usr, "lib/jvm/java-25-openjdk/bin/java").getPath();
+                  int code = run(usr, java, "-Xmx256M", "-version");
+                  say(code == 0 ? "成功！Javaが動いた！" : "失敗 コード" + code);
+              }
+
+              private int run(File usr, String... cmd) throws Exception {
+                  ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true);
+                  String jvm = usr.getPath() + "/lib/jvm/java-25-openjdk/lib";
+                  pb.environment().put("LD_LIBRARY_PATH",
+                          usr.getPath() + "/lib:" + jvm + ":" + jvm + "/server");
+                  pb.environment().put("TMPDIR", getCacheDir().getPath());
+                  Process p = pb.start();
+                  try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                      for (String line; (line = r.readLine()) != null; ) say(line);
+                  }
+                  return p.waitFor();
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v6
+        with:
+          name: playai-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
