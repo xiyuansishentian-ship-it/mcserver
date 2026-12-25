@@ -19,7 +19,7 @@ jobs:
           def get(u):
               return urllib.request.urlopen(urllib.request.Request(u, headers={'User-Agent': 'playai-build'})).read()
           pkgs = {}
-          for arch in ('aarch64'):
+          for arch in ['aarch64']:
               text = get(base + 'dists/stable/main/binary-' + arch + '/Packages').decode()
               for block in text.split('\n\n'):
                   d = dict(l.split(': ', 1) for l in block.split('\n') if ': ' in l and not l.startswith(' '))
@@ -41,6 +41,7 @@ jobs:
                   if dep:
                       todo.append(dep)
           print(sorted(done))
+          assert 'openjdk-25' in done, 'openjdk-25 not found'
           EOF
           python3 get.py
           mkdir -p app/src/main/assets
