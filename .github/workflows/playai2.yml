@@ -11,6 +11,15 @@ jobs:
       - uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: '8.11.1'
+      - uses: actions/cache@v5
+        with:
+          path: ~/playai.keystore
+          key: playai-signing-key
+      - name: Signing key
+        run: |
+          test -f ~/playai.keystore || keytool -genkeypair -keystore ~/playai.keystore \
+            -storepass android -keypass android -alias playai -keyalg RSA -keysize 2048 \
+            -validity 10000 -dname CN=PlayAI
       - name: Get Java for Android
         run: |
           cat > get.py <<'EOF'
@@ -46,6 +55,7 @@ jobs:
           python3 get.py
           mkdir -p app/src/main/assets
           tar -czf app/src/main/assets/jre.bin -C root/data/data/com.termux/files/usr lib
+          cp "$JAVA_HOME/lib/security/cacerts" app/src/main/assets/cacerts
       - name: Create project
         run: |
           mkdir -p app/src/main/java/local/playai
@@ -66,8 +76,16 @@ jobs:
                   applicationId 'local.playai'
                   minSdk 26
                   targetSdk 28
-                  versionCode 1
-                  versionName '0.1'
+                  versionCode 2
+                  versionName '0.2'
+              }
+              signingConfigs {
+                  debug {
+                      storeFile file(System.getenv('HOME') + '/playai.keystore')
+                      storePassword 'android'
+                      keyAlias 'playai'
+                      keyPassword 'android'
+                  }
               }
               lint { checkReleaseBuilds false }
           }
@@ -76,9 +94,13 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
               <application android:label="Play AI Server"
                   android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
-                  <activity android:name=".MainActivity" android:exported="true">
+                  <service android:name=".ServerService" android:exported="false" />
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
@@ -92,84 +114,381 @@ jobs:
           package local.playai;
 
           import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
           import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
           import android.widget.Button;
+          import android.widget.EditText;
           import android.widget.LinearLayout;
           import android.widget.ScrollView;
           import android.widget.TextView;
-          import java.io.*;
+          import java.net.*;
+          import java.util.Collections;
 
           public class MainActivity extends Activity {
+              private final Handler handler = new Handler(Looper.getMainLooper());
               private TextView log;
+              private ScrollView scroll;
+              private int shown = -1;
+
+              private final Runnable refresh = new Runnable() {
+                  public void run() {
+                      if (shown != ServerService.version) {
+                          shown = ServerService.version;
+                          log.setText(ServerService.text());
+                          scroll.post(() -> scroll.fullScroll(ScrollView.FOCUS_DOWN));
+                      }
+                      handler.postDelayed(this, 500);
+                  }
+              };
 
               @Override
               protected void onCreate(Bundle state) {
                   super.onCreate(state);
                   LinearLayout box = new LinearLayout(this);
                   box.setOrientation(LinearLayout.VERTICAL);
-                  box.setPadding(48, 96, 48, 48);
-                  Button b = new Button(this);
-                  b.setText("Javaテスト");
-                  b.setTextSize(22);
+                  box.setPadding(32, 96, 32, 32);
+
+                  TextView ip = new TextView(this);
+                  ip.setTextSize(16);
+                  ip.setTextIsSelectable(true);
+                  ip.setText("アドレス: " + address() + "\nJava版 25565 / 統合版 19132");
+                  box.addView(ip);
+
+                  button(box, "サーバー起動", this::askAndStart);
+                  button(box, "サーバー停止", () -> ServerService.send("stop"));
+
+                  EditText cmd = new EditText(this);
+                  cmd.setHint("コマンド（例: op 名前）");
+                  cmd.setSingleLine(true);
+                  box.addView(cmd);
+                  button(box, "コマンド送信", () -> {
+                      ServerService.send(cmd.getText().toString());
+                      cmd.setText("");
+                  });
+
                   log = new TextView(this);
-                  log.setTextSize(14);
+                  log.setTextSize(12);
                   log.setTextIsSelectable(true);
-                  ScrollView scroll = new ScrollView(this);
+                  scroll = new ScrollView(this);
                   scroll.addView(log);
-                  box.addView(b);
                   box.addView(scroll);
                   setContentView(box);
-                  b.setOnClickListener(v -> {
-                      b.setEnabled(false);
-                      log.setText("");
-                      new Thread(() -> {
-                          try {
-                              test();
-                          } catch (Exception e) {
-                              say("エラー: " + e);
-                          }
-                          runOnUiThread(() -> b.setEnabled(true));
-                      }).start();
-                  });
               }
 
-              private void say(String s) {
-                  runOnUiThread(() -> log.append(s + "\n"));
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  shown = -1;
+                  handler.post(refresh);
               }
 
-              private void test() throws Exception {
-                  File usr = new File(getFilesDir(), "usr");
-                  File done = new File(usr, ".done");
-                  if (!done.exists()) {
-                      say("Javaを展開中...(1回目だけ)");
-                      usr.mkdirs();
-                      File tar = new File(getCacheDir(), "jre.tar.gz");
-                      try (InputStream in = getAssets().open("jre.bin");
-                           OutputStream out = new FileOutputStream(tar)) {
-                          byte[] buf = new byte[65536];
-                          for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
-                      }
-                      int code = run(usr, "/system/bin/tar", "-xzf", tar.getPath(), "-C", usr.getPath());
-                      tar.delete();
-                      if (code != 0) throw new IOException("展開に失敗 " + code);
-                      done.createNewFile();
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  handler.removeCallbacks(refresh);
+              }
+
+              private void button(LinearLayout box, String text, Runnable action) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setOnClickListener(v -> action.run());
+                  box.addView(b);
+              }
+
+              private void askAndStart() {
+                  SharedPreferences prefs = getSharedPreferences("playai", MODE_PRIVATE);
+                  if (prefs.getString("contact", "").length() > 0) {
+                      startServer();
+                      return;
                   }
-                  String java = new File(usr, "lib/jvm/java-25-openjdk/bin/java").getPath();
-                  int code = run(usr, java, "-Xmx256M", "-version");
-                  say(code == 0 ? "成功！Javaが動いた！" : "失敗 コード" + code);
+                  EditText contact = new EditText(this);
+                  contact.setHint("メールアドレスかURL");
+                  contact.setSingleLine(true);
+                  new AlertDialog.Builder(this)
+                          .setTitle("Minecraft EULAに同意しますか？")
+                          .setMessage("https://aka.ms/MinecraftEULA\n\n下の連絡先はPaperMCのダウンロード時に送られます。")
+                          .setView(contact)
+                          .setPositiveButton("同意して起動", (d, w) -> {
+                              String c = contact.getText().toString().trim();
+                              if (c.length() > 0) {
+                                  prefs.edit().putString("contact", c).apply();
+                                  startServer();
+                              }
+                          })
+                          .setNegativeButton("やめる", null)
+                          .show();
               }
 
-              private int run(File usr, String... cmd) throws Exception {
-                  ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true);
+              private void startServer() {
+                  startForegroundService(new Intent(this, ServerService.class));
+              }
+
+              private String address() {
+                  try {
+                      for (NetworkInterface n : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                          if (!n.getName().startsWith("wlan")) continue;
+                          for (InetAddress a : Collections.list(n.getInetAddresses())) {
+                              if (a instanceof Inet4Address) return a.getHostAddress();
+                          }
+                      }
+                  } catch (Exception e) {
+                      return "不明";
+                  }
+                  return "不明（Wi-Fiを確認）";
+              }
+          }
+          EOF
+          cat > app/src/main/java/local/playai/ServerService.java <<'EOF'
+          package local.playai;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.os.IBinder;
+          import android.os.PowerManager;
+          import java.io.*;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+          import java.util.*;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          public class ServerService extends Service {
+              static volatile int version = 0;
+              private static final StringBuilder LOG = new StringBuilder();
+              private static volatile Process server;
+              private static volatile boolean busy;
+              private String agent;
+
+              static synchronized void say(String s) {
+                  LOG.append(s).append('\n');
+                  if (LOG.length() > 20000) LOG.delete(0, LOG.length() - 15000);
+                  version++;
+              }
+
+              static synchronized String text() {
+                  return LOG.toString();
+              }
+
+              static void send(String command) {
+                  Process p = server;
+                  if (p == null) {
+                      say("サーバーは動いていません");
+                      return;
+                  }
+                  new Thread(() -> {
+                      try {
+                          OutputStream out = p.getOutputStream();
+                          out.write((command + "\n").getBytes(StandardCharsets.UTF_8));
+                          out.flush();
+                      } catch (IOException e) {
+                          say("送信エラー: " + e);
+                      }
+                  }).start();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel(
+                          "server", "サーバー", NotificationManager.IMPORTANCE_LOW));
+                  PendingIntent open = PendingIntent.getActivity(this, 0,
+                          new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                  startForeground(1, new Notification.Builder(this, "server")
+                          .setContentTitle("Play AI Server 起動中")
+                          .setSmallIcon(android.R.drawable.ic_media_play)
+                          .setContentIntent(open)
+                          .build());
+                  if (busy) return START_NOT_STICKY;
+                  busy = true;
+                  new Thread(() -> {
+                      PowerManager.WakeLock lock = getSystemService(PowerManager.class)
+                              .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "playai:server");
+                      lock.acquire();
+                      try {
+                          runServer();
+                      } catch (Exception e) {
+                          say("エラー: " + e);
+                      } finally {
+                          server = null;
+                          busy = false;
+                          lock.release();
+                          stopForeground(true);
+                          stopSelf();
+                      }
+                  }).start();
+                  return START_NOT_STICKY;
+              }
+
+              private void runServer() throws Exception {
+                  agent = "PlayAIServer/0.2 (" + getSharedPreferences("playai", MODE_PRIVATE)
+                          .getString("contact", "") + ")";
+                  File usr = new File(getFilesDir(), "usr");
+                  unpackJava(usr);
+                  File certs = new File(getFilesDir(), "cacerts");
+                  copyAsset("cacerts", certs);
+
+                  File dir = new File(getFilesDir(), "server");
+                  File plugins = new File(dir, "plugins");
+                  plugins.mkdirs();
+
+                  File paper = new File(dir, "paper.jar");
+                  if (!paper.exists()) download(latestPaper(), paper);
+                  String geyser = "https://download.geysermc.org/v2/projects/";
+                  String tail = "/versions/latest/builds/latest/downloads/spigot";
+                  File g = new File(plugins, "Geyser-Spigot.jar");
+                  if (!g.exists()) download(geyser + "geyser" + tail, g);
+                  File f = new File(plugins, "floodgate-spigot.jar");
+                  if (!f.exists()) download(geyser + "floodgate" + tail, f);
+
+                  write(new File(dir, "eula.txt"), "eula=true\n");
+                  File props = new File(dir, "server.properties");
+                  if (!props.exists()) {
+                      write(props, "motd=Play AI Server\nserver-port=25565\nview-distance=6\n"
+                              + "simulation-distance=4\nmax-players=5\n");
+                  }
+
+                  say("サーバーを起動します...");
+                  String java = new File(usr, "lib/jvm/java-25-openjdk/bin/java").getPath();
+                  ProcessBuilder pb = new ProcessBuilder(java, "-Xms512M", "-Xmx1536M",
+                          "-Djava.io.tmpdir=" + getCacheDir().getPath(),
+                          "-Duser.home=" + dir.getPath(),
+                          "-Djavax.net.ssl.trustStore=" + certs.getPath(),
+                          "-Djavax.net.ssl.trustStorePassword=changeit",
+                          "-jar", "paper.jar", "--nogui", "--nojline");
+                  pb.directory(dir);
+                  server = start(usr, pb);
+                  read(server);
+                  say("サーバーが止まりました（コード " + server.waitFor() + "）");
+              }
+
+              private Process start(File usr, ProcessBuilder pb) throws IOException {
                   String jvm = usr.getPath() + "/lib/jvm/java-25-openjdk/lib";
+                  pb.redirectErrorStream(true);
                   pb.environment().put("LD_LIBRARY_PATH",
                           usr.getPath() + "/lib:" + jvm + ":" + jvm + "/server");
                   pb.environment().put("TMPDIR", getCacheDir().getPath());
-                  Process p = pb.start();
-                  try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                  return pb.start();
+              }
+
+              private void read(Process p) throws IOException {
+                  try (BufferedReader r = new BufferedReader(
+                          new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
                       for (String line; (line = r.readLine()) != null; ) say(line);
                   }
-                  return p.waitFor();
+              }
+
+              private void unpackJava(File usr) throws Exception {
+                  File done = new File(usr, ".done");
+                  if (done.exists()) return;
+                  say("Javaを展開中...(1回目だけ)");
+                  usr.mkdirs();
+                  File tar = new File(getCacheDir(), "jre.tar.gz");
+                  copyAsset("jre.bin", tar);
+                  Process p = start(usr, new ProcessBuilder(
+                          "/system/bin/tar", "-xzf", tar.getPath(), "-C", usr.getPath()));
+                  read(p);
+                  int code = p.waitFor();
+                  tar.delete();
+                  if (code != 0) throw new IOException("展開に失敗 " + code);
+                  done.createNewFile();
+              }
+
+              private void copyAsset(String name, File to) throws IOException {
+                  try (InputStream in = getAssets().open(name)) {
+                      copy(in, to);
+                  }
+              }
+
+              private static void copy(InputStream in, File to) throws IOException {
+                  try (OutputStream out = new FileOutputStream(to)) {
+                      byte[] buf = new byte[65536];
+                      for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                  }
+              }
+
+              private static void write(File file, String text) throws IOException {
+                  try (OutputStream out = new FileOutputStream(file)) {
+                      out.write(text.getBytes(StandardCharsets.UTF_8));
+                  }
+              }
+
+              private HttpURLConnection connect(String url) throws IOException {
+                  HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                  c.setRequestProperty("User-Agent", agent);
+                  c.setConnectTimeout(30000);
+                  c.setReadTimeout(60000);
+                  int code = c.getResponseCode();
+                  if (code != 200) throw new IOException("HTTP " + code + " " + url);
+                  return c;
+              }
+
+              private String fetch(String url) throws IOException {
+                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                  try (InputStream in = connect(url).getInputStream()) {
+                      byte[] buf = new byte[65536];
+                      for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                  }
+                  return new String(out.toByteArray(), StandardCharsets.UTF_8);
+              }
+
+              private void download(String url, File to) throws IOException {
+                  say(to.getName() + " をダウンロード中...");
+                  File part = new File(to.getPath() + ".part");
+                  try (InputStream in = connect(url).getInputStream()) {
+                      copy(in, part);
+                  }
+                  if (!part.renameTo(to)) throw new IOException("保存に失敗 " + to.getName());
+              }
+
+              private String latestPaper() throws Exception {
+                  say("Paperの最新版を探しています...");
+                  String api = "https://fill.papermc.io/v3/projects/paper";
+                  JSONObject groups = new JSONObject(fetch(api)).getJSONObject("versions");
+                  List<String> all = new ArrayList<>();
+                  for (Iterator<String> it = groups.keys(); it.hasNext(); ) {
+                      JSONArray list = groups.getJSONArray(it.next());
+                      for (int i = 0; i < list.length(); i++) {
+                          if (!list.getString(i).contains("-")) all.add(list.getString(i));
+                      }
+                  }
+                  all.sort((a, b) -> compare(b, a));
+                  for (String v : all) {
+                      JSONArray builds = new JSONArray(fetch(api + "/versions/" + v + "/builds"));
+                      for (int i = 0; i < builds.length(); i++) {
+                          JSONObject build = builds.getJSONObject(i);
+                          if (build.getString("channel").equals("STABLE")) {
+                              say("Paper " + v);
+                              return build.getJSONObject("downloads")
+                                      .getJSONObject("server:default").getString("url");
+                          }
+                      }
+                  }
+                  throw new IOException("Paperが見つかりません");
+              }
+
+              private static int compare(String a, String b) {
+                  String[] x = a.split("\\.");
+                  String[] y = b.split("\\.");
+                  for (int i = 0; i < Math.max(x.length, y.length); i++) {
+                      int m = i < x.length ? Integer.parseInt(x[i]) : 0;
+                      int n = i < y.length ? Integer.parseInt(y[i]) : 0;
+                      if (m != n) return Integer.compare(m, n);
+                  }
+                  return 0;
               }
           }
           EOF
